@@ -22,6 +22,51 @@ const { createAlertTrackingRouter } = require("./alertTracking.js");
 const trackingRoutes = createAlertTrackingRouter({ poolPromise, authenticateMember, authenticateUser });
 router.use("/tracking", trackingRoutes);
 
+async function getAlertReliabilityAndLevel(alert) {
+  const nearby = await getNearbyAlerts(
+    Number(alert.latitude),
+    Number(alert.longitude),
+    5
+  );
+
+  const usersReliability = new Map();
+
+  for (const report of nearby) {
+    if (!report.email || usersReliability.has(report.email)) continue;
+
+    const value = Number(
+      report.userReliability ?? report.reliability
+    );
+
+    if (Number.isFinite(value)) {
+      usersReliability.set(report.email, value);
+    }
+  }
+
+  if (alert.email && !usersReliability.has(alert.email)) {
+    const value = Number(alert.reliability);
+
+    if (Number.isFinite(value)) {
+      usersReliability.set(alert.email, value);
+    }
+  }
+
+  const reliabilityValues = [...usersReliability.values()];
+
+  const isCombined = usersReliability.size >= 2;
+
+  const reliability = reliabilityValues.length
+    ? reliabilityValues.reduce((sum, value) => sum + value, 0) /
+      reliabilityValues.length
+    : Number(alert.reliability);
+
+  return {
+    isCombined,
+    reliability,
+    level: getAlertLevel(isCombined, reliability)
+  };
+}
+
 function parseArray(value) {
   if (Array.isArray(value)) return value;
   if (!value) return [];
@@ -75,27 +120,26 @@ function toRad(value) {
 }
 
 async function getNearbyStationMembers(latitude, longitude) {
-  const location = `${latitude},${longitude}`;
-  const radiusMeters = 1000;
-  const results = await Promise.all(["police", "fire_station"].map(type =>
-    fetchNearbyPlaces(type, location, radiusMeters, process.env.GOOGLE_MAPS_API_KEY)
-  ));
-  const placeIds = new Set();
-  for (const place of results.flat()) {
-    const point = place.geometry?.location;
-    if (place.place_id && Number.isFinite(point?.lat) && Number.isFinite(point.lng) &&
-        haversineDistanceMeters(latitude, longitude, point.lat, point.lng) <= radiusMeters) {
-      placeIds.add(place.place_id);
-    }
-  }
-  if (!placeIds.size) return [];
   const pool = await poolPromise;
   const [members] = await pool.execute(`
-    SELECT m.email, m.phone, m.fcmToken, m.telegramChatId
-    FROM Stations s JOIN Members m ON m.stationId = s.stationId
-    WHERE s.googlePlaceId IN (${Array.from(placeIds, () => "?").join(", ")})
-  `, [...placeIds]);
-  return members;
+    SELECT email, phone, fcmToken, telegramChatId, stationId, withinCoverage, distanceMeters
+    FROM (
+      SELECT c.*, MIN(c.distanceMeters) OVER () AS nearestMeters
+      FROM (
+        SELECT m.email, m.phone, m.fcmToken, m.telegramChatId, s.stationId,
+          COALESCE(ST_Intersects(s.coverage, ST_SRID(POINT(?, ?), 4326)), 0) AS withinCoverage,
+          ST_Distance_Sphere(s.location, ST_SRID(POINT(?, ?), 4326)) AS distanceMeters
+        FROM Stations s JOIN Members m ON m.stationId = s.stationId
+      ) c
+    ) r
+    WHERE withinCoverage = 1 OR distanceMeters <= CASE
+      WHEN nearestMeters <= 5000 THEN 5000
+      WHEN nearestMeters <= 15000 THEN 15000
+      ELSE 30000
+    END
+    ORDER BY withinCoverage DESC, distanceMeters
+  `, [longitude, latitude, longitude, latitude]);
+  return members.map(member => ({ ...member, withinCoverage: Number(member.withinCoverage) === 1 }));
 }
 
 async function getNearbyAlerts(latitude, longitude, radiusKm, stationId) {
@@ -145,38 +189,47 @@ async function getNearbyAlerts(latitude, longitude, radiusKm, stationId) {
   }));
 }
 
-function getAlertLevel(hasNearbyAlert, hasIncident) {
-  if (hasNearbyAlert && hasIncident) {
-    return 3;
+function getAlertLevel(isCombined, reliability) {
+  if (isCombined) {
+    return reliability > 49 ? 3 : 2;
   }
 
-  if (hasIncident) {
-    return 2;
-  }
-
-  if (hasNearbyAlert) {
-    return 1;
-  }
-
-  return 0;
+  return reliability > 49 ? 1 : 0;
 }
 
 async function sendAlertNotifications(level, members, alertData) {
-  if (level === 0) {
-    return;
+  if (level === 0 || !members.length) return;
+
+  const notifications = [
+    sendPushNotifications(members, alertData)
+  ];
+
+  if (level >= 2) {
+    notifications.push(
+      sendTelegramNotification(members, alertData)
+    );
   }
 
-  if (level === 1) {
-    return sendPushNotifications(members, alertData);
+  if (level >= 3) {
+    notifications.push(
+      sendSmsNotifications(members, alertData)
+    );
   }
 
-  if (level === 2) {
-    return sendTelegramNotification(members, alertData);
-  }
+  const results = await Promise.allSettled(notifications);
 
-  if (level === 3) {
-    return sendSmsNotifications(members, alertData);
-  }
+  results.forEach((result, index) => {
+    if (result.status === "rejected") {
+      const channels = ["Push", "Telegram", "SMS"];
+
+      console.error(
+        `Error enviando notificación por ${channels[index]}:`,
+        result.reason
+      );
+    }
+  });
+
+  return results;
 }
 
 function haversineDistanceMeters(lat1, lon1, lat2, lon2) {
@@ -287,12 +340,54 @@ router.post("/", authenticateUser, upload.array("images"), async (req, res) => {
 
     const alertId = result.insertId;
     await alertStream.refresh();
+    let notification = { status: "not_required", level: 0 };
+
+    try {
+      const alertData = {
+        alertId,
+        email,
+        latitude: userLat,
+        longitude: userLon,
+        reliability: Number(reliability)
+      };
+
+      const classification = await getAlertReliabilityAndLevel(alertData);
+      const level = classification.level;
+
+      notification = { status: "not_required", level };
+
+      if (level > 0) {
+        const members = await getNearbyStationMembers(userLat, userLon);
+
+        if (members.length) {
+          const attempts = await sendAlertNotifications(level, members, {
+            ...alertData,
+            reliability: classification.reliability,
+            isCombined: classification.isCombined
+          });
+
+          const failed = Array.isArray(attempts) &&
+            attempts.some(attempt => attempt.status === "rejected");
+
+          notification = {
+            status: failed ? "unconfirmed" : "requested",
+            level
+          };
+        } else {
+          notification = { status: "no_recipients", level };
+        }
+      }
+    } catch (notificationError) {
+      console.error("Error al enviar notificaciones:", notificationError);
+      notification = { status: "unconfirmed", level: notification?.level ?? 0 };
+    }
 
     res.status(201).json({
       message: "Alerta registrada exitosamente.",
       alertId,
       images: imageUrls,
       analysisRequired: imageUrls.length > 0,
+      notification
     });
   } catch (error) {
     console.error("Error al crear alerta en MySQL:", error);
@@ -344,29 +439,6 @@ router.post("/:alertId/analyze", authenticateUser, async (req, res) => {
     ]);
     await alertStream.refresh();
 
-    const nearby = await getNearbyAlerts(Number(alert.latitude), Number(alert.longitude), 5);
-    const hasNearbyAlert = nearby.some(other => String(other.alertId) !== String(alert.alertId));
-    const hasIncident = analysis.some(result => result?.incident_detected === true);
-    const level = getAlertLevel(hasNearbyAlert, hasIncident);
-    let notification = { status: "not_required", level };
-    if (level > 0) {
-      try {
-        const members = await getNearbyStationMembers(alert.latitude, alert.longitude);
-        if (members.length) {
-          const attempts = await sendAlertNotifications(level, members, {
-            alertId: alert.alertId, email: alert.email,
-            latitude: Number(alert.latitude), longitude: Number(alert.longitude), analysis,
-          });
-          const failed = Array.isArray(attempts) && attempts.some(attempt => attempt.status === "rejected");
-          notification = { status: failed ? "unconfirmed" : "requested", level };
-        } else {
-          notification = { status: "no_recipients", level };
-        }
-      } catch {
-        notification = { status: "unconfirmed", level };
-      }
-    }
-
     let tips = [];
     let tipsStatus = "available";
     try { tips = await getIncidentTips(getFirestore(), analysis); }
@@ -377,7 +449,7 @@ router.post("/:alertId/analyze", authenticateUser, async (req, res) => {
       alertId: alert.alertId,
       analysis,
       errors: errors.sort((a, b) => a.imageIndex - b.imageIndex),
-      tips, tipsStatus, notification,
+      tips, tipsStatus,
     });
   } catch {
     res.status(500).json({ error: "No fue posible completar el análisis de la alerta." });
