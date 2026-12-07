@@ -107,10 +107,14 @@ router.put("/:stationId/coverage", authenticateMember, requireRole("Jefe de Esta
 });
 
 router.post("/", authenticateMember, requireRole("Jefe de Estacion"), async (req, res) => {
-  const { name, placeId, coverage } = req.body || {};
+  const { name, placeId, location, coverage } = req.body || {};
   if (typeof name !== "string" || !name.trim() || [...name.trim()].length > 100 ||
       typeof placeId !== "string" || !/^[!-~]{1,512}$/.test(placeId)) {
     return res.status(400).json({ error: "Envía el nombre de la estación y el placeId del marcador." });
+  }
+  const { lat, lng } = location || {};
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+    return res.status(400).json({ error: "Envía location con lat y lng válidas." });
   }
   if (coverage?.type !== "Polygon" || !Array.isArray(coverage.coordinates) ||
       !coverage.coordinates.length || !coverage.coordinates.every(isClosedRing)) {
@@ -120,12 +124,12 @@ router.post("/", authenticateMember, requireRole("Jefe de Estacion"), async (req
     const pool = await poolPromise;
     const polygon = JSON.stringify({ type: "Polygon", coordinates: coverage.coordinates });
     const [result] = await pool.execute(`
-      INSERT INTO Stations (name, googlePlaceId, coverage)
-      SELECT ?, ?, p.geom FROM (SELECT ST_GeomFromGeoJSON(?, 1, 4326) AS geom) AS p
+      INSERT INTO Stations (name, googlePlaceId, location, coverage)
+      SELECT ?, ?, ST_SRID(POINT(?, ?), 4326), p.geom FROM (SELECT ST_GeomFromGeoJSON(?, 1, 4326) AS geom) AS p
       WHERE ST_IsValid(p.geom)
-    `, [name.trim(), placeId, polygon]);
+    `, [name.trim(), placeId, lng, lat, polygon]);
     if (!result.affectedRows) return res.status(400).json({ error: "El polígono de cobertura es inválido." });
-    res.status(201).json({ stationId: result.insertId, name: name.trim(), placeId });
+    res.status(201).json({ stationId: result.insertId, name: name.trim(), placeId, location: { lat, lng } });
   } catch (error) {
     if (error.code === "ER_DUP_ENTRY") return res.status(409).json({ error: "La estación ya está registrada." });
     if (error.code === "ER_GIS_INVALID_DATA") return res.status(400).json({ error: "El polígono de cobertura es inválido." });
