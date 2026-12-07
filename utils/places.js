@@ -22,16 +22,9 @@ function placesError(error) {
   return failure;
 }
 const SEARCHES = {
-  fire_station: {
-    keywords: ["bomberos", "bomberos voluntarios", "bomberos municipales", "estación de bomberos"],
-    match: /bombero/i,
-  },
-  police: {
-    keywords: ["policía", "PNC", "comisaría", "subestación de policía", "policía municipal"],
-    match: /polic[ií]a|\bPNC\b|comisar[ií]a|\bPMT\b/i,
-  },
+  police: { keyword: "policía", match: /polic[ií]a|\bPNC\b|comisar[ií]a|\bPMT\b/i },
+  fire_station: { keyword: "bomberos", match: /bombero/i },
 };
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function placesData(response, allowEmpty = false) {
   if (response.data.status === "OK" || (allowEmpty && response.data.status === "ZERO_RESULTS")) {
@@ -57,55 +50,22 @@ function parseSearch(location, radius) {
   return { latitude, longitude, radius: distance };
 }
 
-async function fetchPages(endpoint, params) {
-  const results = [];
-  let query = params;
-  for (let page = 0; page < 3; page++) {
-    let response;
-    for (let attempt = 0; attempt < 4; attempt++) {
-      if (page) await sleep(2000);
-      try {
-        response = await axios.get(`https://maps.googleapis.com/maps/api/place/${endpoint}/json`, { params: query, timeout: 15000 });
-      } catch (error) { throw placesError(error); }
-      if (!page || response.data.status !== "INVALID_REQUEST") break;
-    }
-    const data = placesData(response, true);
-    results.push(...(data.results || []));
-    if (!data.next_page_token) break;
-    query = { pagetoken: data.next_page_token, key: params.key };
-  }
-  return results;
-}
-async function searchArea(type, circle, apiKey, depth) {
-  const { latitude, longitude, radius } = circle;
-  const base = { location: `${latitude},${longitude}`, radius: Math.ceil(radius), language: "es", key: apiKey };
-  const { keywords } = SEARCHES[type];
-  const batches = await Promise.all([
-    fetchPages("nearbysearch", { ...base, type }),
-    ...keywords.map(keyword => fetchPages("nearbysearch", { ...base, keyword })),
-    ...keywords.map(query => fetchPages("textsearch", { ...base, query })),
-  ]);
-  const results = batches.flat();
-  if (depth > 0 && batches.some(batch => batch.length >= 60)) {
-    const dLat = radius / 2 / 111320;
-    const dLng = dLat / Math.cos(latitude * Math.PI / 180);
-    for (const y of [-1, 1]) {
-      for (const x of [-1, 1]) {
-        const child = { latitude: latitude + y * dLat, longitude: longitude + x * dLng, radius: radius * 0.71 };
-        results.push(...await searchArea(type, child, apiKey, depth - 1));
-      }
-    }
-  }
-  return results;
-}
 async function fetchNearbyPlaces(type, location, radius, apiKey) {
   const circle = parseSearch(location, radius);
-  const results = await searchArea(type, circle, apiKey, 2);
+  const base = { location: `${circle.latitude},${circle.longitude}`, radius: circle.radius, key: apiKey, language: "es" };
+  const batches = await Promise.all([{ type }, { keyword: SEARCHES[type].keyword }].map(async filter => {
+    let response;
+    try {
+      response = await axios.get("https://maps.googleapis.com/maps/api/place/nearbysearch/json", {
+        params: { ...base, ...filter },
+        timeout: 15000,
+      });
+    } catch (error) { throw placesError(error); }
+    return placesData(response, true).results || [];
+  }));
   const unique = new Map();
-  for (const place of results) {
-    const relevant = place.types?.includes(type) || SEARCHES[type].match.test(place.name || "");
-    if (relevant && place.business_status !== "CLOSED_PERMANENTLY" &&
-        metersBetween(circle, place.geometry.location) <= circle.radius) {
+  for (const place of batches.flat()) {
+    if (place.types?.includes(type) || SEARCHES[type].match.test(place.name || "")) {
       unique.set(place.place_id, { place_id: place.place_id, name: place.name || null, geometry: place.geometry });
     }
   }
