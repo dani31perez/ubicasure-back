@@ -14,10 +14,14 @@ const newsRoutes = require("./routes/news");
 
 const app = express();
 app.use(express.json());
-// Public read endpoints used by the browser dashboard. Keep other routes intact.
+// Dashboard browser access. Authentication remains enforced in the routes.
 app.use((req, res, next) => {
-  if (!/^\/(?:news\/(?:getNews|getXNews|getRSSNews)|detection\/predictions)\/?$/.test(req.path) ||
-      !["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
+  const publicRead = /^\/(?:news\/(?:getNews|getXNews|getRSSNews)|detection\/predictions)\/?$/.test(req.path);
+  const coverageRead = /^\/stations\/[1-9]\d*\/coverage\/?$/.test(req.path);
+  const memberLogin = /^\/members\/login\/?$/.test(req.path);
+  const methods = memberLogin ? ["POST", "OPTIONS"] : ["GET", "HEAD", "OPTIONS"];
+  if (!(publicRead || coverageRead || memberLogin) || !methods.includes(req.method)) return next();
+
   const allowed = (process.env.DASHBOARD_ORIGINS || "").split(",").map(value => value.trim()).filter(Boolean);
   const origin = req.headers.origin;
   if (allowed.length) {
@@ -25,7 +29,9 @@ app.use((req, res, next) => {
     if (origin && !allowed.includes(origin)) return res.status(403).json({ error: "Origen no permitido." });
     if (origin) res.set("Access-Control-Allow-Origin", origin);
   } else res.set("Access-Control-Allow-Origin", "*");
-  res.set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+  res.set("Access-Control-Allow-Methods", methods.join(", "));
+  if (coverageRead) res.set("Access-Control-Allow-Headers", "Authorization, Content-Type");
+  if (memberLogin) res.set("Access-Control-Allow-Headers", "Content-Type");
   if (req.method === "OPTIONS") return res.status(204).end();
   next();
 });
@@ -69,6 +75,3 @@ function shutdown() {
 }
 process.once("SIGTERM", shutdown);
 process.once("SIGINT", shutdown);
-
-
-
