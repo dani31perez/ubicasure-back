@@ -1,110 +1,86 @@
-class ReportLinkError extends Error {
-  constructor(status, code, message) { super(message); this.status = status; this.code = code; }
-}
-const sameEmail = (a, b) => typeof a === "string" && typeof b === "string" && a.trim().toLowerCase() === b.trim().toLowerCase();
-function positiveId(value) {
-  return ["string", "number"].includes(typeof value) && /^[1-9]\d*$/.test(String(value)) && Number.isSafeInteger(Number(value));
-}
-function imageUrls(value) {
-  if (typeof value === "string") { try { value = JSON.parse(value); } catch { return []; } }
-  return Array.isArray(value) ? value.filter(url => typeof url === "string" && /^https?:\/\//i.test(url)) : [];
-}
-function utcTimestamp(value) {
-  if (value == null) return null;
-  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.toISOString() : null;
-  if (typeof value !== "string") return null;
-  let text = value.trim().replace(" ", "T");
-  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(text)) text += "Z";
-  const time = Date.parse(text);
-  return Number.isFinite(time) ? new Date(time).toISOString() : null;
-}
+const { ReportError, emailKey, positiveId, utcTimestamp, imageUrls } = require("./reportGroups");
+const { runSqlTransaction } = require("./sqlTransaction");
 
-function createReportLinks({ db }) {
-  const links = db.collection("reportLinks");
-  function matches(link, report) {
-    return String(link.reportId) === String(report.reportId) && Number(link.stationId) === Number(report.stationId) &&
-      sameEmail(link.userEmail, report.userEmail) && positiveId(link.alertId);
-  }
-  async function get(report) {
-    const snapshot = await links.doc(String(report.reportId)).get();
-    if (!snapshot.exists) return positiveId(report.alertId) ? { alertId: String(report.alertId) } : null;
-    const link = snapshot.data();
-    if (!matches(link, report)) throw new ReportLinkError(409, "invalid_report_link", "No se pudo verificar la alerta vinculada al reporte.");
-    return link;
-  }
-  async function save(report, alertId) {
-    const value = { reportId: String(report.reportId), stationId: Number(report.stationId), userEmail: report.userEmail, alertId: String(alertId) };
-    if (!positiveId(alertId)) throw new ReportLinkError(400, "invalid_alert", "Selecciona una alerta válida.");
-    return db.runTransaction(async transaction => {
-      const ref = links.doc(String(report.reportId));
-      const old = await transaction.get(ref);
-      if (old.exists && (!matches(old.data(), report) || String(old.data().alertId) !== String(alertId))) {
-        throw new ReportLinkError(409, "report_already_linked", "Este reporte ya tiene una alerta vinculada.");
-      }
-      if (!old.exists) transaction.create(ref, value);
-      return value;
-    });
-  }
-  return { get, save };
-}
-
-function createReportDetailHandlers({ poolPromise, links, chats }) {
-  async function reportFor(req) {
-    if (!positiveId(req.params.reportId)) throw new ReportLinkError(400, "invalid_report", "Selecciona un reporte válido.");
+// Reports.combinedId y Alerts.combinedId son la única relación del reporte.
+function createReportDetailHandlers({ poolPromise, chats }) {
+  async function context(req) {
+    if (!positiveId(req.params.reportId)) throw new ReportError(400, "invalid_report", "Selecciona un reporte válido.");
     const pool = await poolPromise;
-    const [rows] = await pool.execute("SELECT * FROM Reports WHERE reportId = ? AND stationId = ?", [req.params.reportId, req.member.stationId]);
-    if (!rows.length) throw new ReportLinkError(404, "report_not_found", "Reporte no encontrado en tu estación.");
-    return rows[0];
-  }
-  async function detail(report) {
-    const link = await links.get(report);
-    let alert = null;
-    if (link) {
-      const pool = await poolPromise;
-      const [rows] = await pool.execute(`
-        SELECT alertId, email, images, DATE_FORMAT(fechaCreacion, '%Y-%m-%dT%H:%i:%sZ') AS createdAt
-        FROM Alerts WHERE alertId = ? AND email = ?
-      `, [link.alertId, report.userEmail]);
-      if (rows.length) alert = { alertId: String(rows[0].alertId), createdAt: utcTimestamp(rows[0].createdAt), images: imageUrls(rows[0].images) };
-    }
-    const chat = await chats.findExisting(report.userEmail, report.stationId);
-    return { reportId: Number(report.reportId), alert, canLinkAlert: !link,
-      chatId: chat?.id ?? null, chatUserName: chat?.data().userName ?? null,
-      anchorAt: alert?.createdAt ?? utcTimestamp(report.createdAt), anchorSource: alert?.createdAt ? "alert" : "report" };
+    return runSqlTransaction(pool, async connection => {
+      const [reports] = await connection.execute(`
+        SELECT r.*, DATE_FORMAT(r.createdAt, '%Y-%m-%dT%H:%i:%sZ') AS createdAt
+        FROM Reports r WHERE r.reportId = ? AND r.stationId = ?
+      `, [req.params.reportId, req.member.stationId]);
+      if (!reports.length) throw new ReportError(404, "report_not_found", "Reporte no encontrado en tu estación.");
+      const report = reports[0];
+      let alerts = [];
+      if (report.combinedId != null) {
+        [alerts] = await connection.execute(`
+          SELECT a.alertId, a.combinedId, a.email AS userEmail, u.fullName AS userName,
+            a.images, a.active, a.latitude, a.longitude,
+            DATE_FORMAT(a.fechaCreacion, '%Y-%m-%dT%H:%i:%sZ') AS createdAt
+          FROM Alerts a LEFT JOIN Users u ON u.email = a.email
+          WHERE a.combinedId = ? ORDER BY a.fechaCreacion, a.alertId
+        `, [report.combinedId]);
+      }
+      return { report, alerts };
+    });
   }
   const respond = handler => async (req, res) => {
     res.set("Cache-Control", "no-store");
     try { await handler(req, res); }
     catch (error) {
-      const known = error instanceof ReportLinkError || (Number.isInteger(error.status) && typeof error.code === "string");
+      const known = error instanceof ReportError || (Number.isInteger(error.status) && typeof error.code === "string");
       if (!known) console.error("report.details.error", { code: error.code });
       res.status(known ? error.status : 503).json({ error: known ? error.message : "No se pudieron consultar los detalles del reporte.",
         code: known ? error.code : "report_details_unavailable" });
     }
   };
   return {
-    details: respond(async (req, res) => res.json(await detail(await reportFor(req)))),
-    link: respond(async (req, res) => {
-      const report = await reportFor(req);
-      const alertId = req.body?.alertId;
-      if (!positiveId(alertId)) throw new ReportLinkError(400, "invalid_alert", "Selecciona una alerta válida.");
-      const pool = await poolPromise;
-      const [alerts] = await pool.execute(`
-        SELECT a.alertId FROM Alerts a JOIN AlertAttendingStations ats ON ats.alertId = a.alertId
-        WHERE a.alertId = ? AND a.email = ? AND ats.stationId = ?
-      `, [alertId, report.userEmail, req.member.stationId]);
-      if (!alerts.length) throw new ReportLinkError(403, "alert_not_attended", "Selecciona una alerta de este usuario atendida por tu estación.");
-      await links.save(report, alertId);
-      res.json(await detail(report));
+    details: respond(async (req, res) => {
+      const { report, alerts } = await context(req);
+      const emails = [...new Map((alerts.length ? alerts.map(a => a.userEmail) : [report.userEmail]).map(email => [emailKey(email), email]))];
+      const lookup = new Map(await Promise.all(emails.map(async ([key, email]) => {
+        try { return [key, { chat: await chats.findExisting(email, report.stationId), unavailable: false }]; }
+        catch { return [key, { chat: null, unavailable: true }]; }
+      })));
+      const entries = alerts.map(a => {
+        const info = lookup.get(emailKey(a.userEmail));
+        return { alertId: String(a.alertId), userEmail: a.userEmail, userName: a.userName ?? null,
+          createdAt: utcTimestamp(a.createdAt), images: imageUrls(a.images), active: Number(a.active) === 1,
+          latitude: Number(a.latitude), longitude: Number(a.longitude),
+          chatId: info?.chat?.id ?? null, chatLookupUnavailable: info?.unavailable ?? false };
+      });
+      const primary = entries.find(a => emailKey(a.userEmail) === emailKey(report.userEmail)) ?? entries[0] ?? null;
+      const fallbackChat = lookup.get(emailKey(report.userEmail));
+      res.json({ reportId: Number(report.reportId), combinedId: report.combinedId == null ? null : Number(report.combinedId),
+        alerts: entries, alertCount: entries.length, userCount: new Set(entries.map(a => emailKey(a.userEmail))).size,
+        legacyUnlinked: report.combinedId == null,
+        // Campos de compatibilidad para la pantalla anterior, sin permitir vincular a mano.
+        alert: primary, canLinkAlert: false, chatId: primary?.chatId ?? fallbackChat?.chat?.id ?? null,
+        chatUserName: primary?.userName ?? fallbackChat?.chat?.data().userName ?? null,
+        chatLookupUnavailable: fallbackChat?.unavailable ?? false,
+        anchorAt: primary?.createdAt ?? utcTimestamp(report.createdAt), anchorSource: primary?.createdAt ? "alert" : "report" });
     }),
     conversation: respond(async (req, res) => {
-      const report = await reportFor(req);
-      const value = await detail(report);
-      if (!value.chatId) throw new ReportLinkError(404, "chat_not_found", "No existe una conversación entre este usuario y tu estación.");
-      const chat = await chats.setActive(value.chatId, { kind: "station", email: req.member.email, stationId: req.member.stationId }, true);
-      res.json({ chatId: chat.id, userEmail: report.userEmail, userName: chat.userName ?? null,
-        station: chat.users[1], anchorAt: value.anchorAt, anchorSource: value.anchorSource });
+      const { report, alerts } = await context(req);
+      const selected = req.body?.alertId;
+      if (selected != null && !positiveId(selected)) throw new ReportError(400, "invalid_alert", "Selecciona una alerta válida del reporte.");
+      const alert = selected == null ? alerts.find(a => emailKey(a.userEmail) === emailKey(report.userEmail)) ?? alerts[0]
+        : alerts.find(a => String(a.alertId) === String(selected));
+      if (selected != null && !alert) throw new ReportError(403, "alert_not_in_report", "Esta alerta no pertenece al grupo del reporte.");
+      const userEmail = alert?.userEmail ?? report.userEmail;
+      const existing = await chats.findExisting(userEmail, report.stationId);
+      if (!existing) throw new ReportError(404, "chat_not_found", "No existe una conversación entre este usuario y tu estación.");
+      const chat = await chats.setActive(existing.id, { kind: "station", email: req.member.email, stationId: req.member.stationId }, true);
+      res.json({ chatId: chat.id, userEmail, userName: alert?.userName ?? chat.userName ?? null, station: chat.users[1],
+        combinedId: report.combinedId == null ? null : Number(report.combinedId), alertId: alert ? String(alert.alertId) : null,
+        anchorAt: utcTimestamp(alert?.createdAt) ?? utcTimestamp(report.createdAt), anchorSource: alert?.createdAt ? "alert" : "report" });
+    }),
+    obsoleteLink: respond(async (req, res) => {
+      await context(req);
+      res.status(410).json({ code: "report_uses_combined_id", error: "La relación del reporte se consulta por combinedId. Actualiza la aplicación." });
     }),
   };
 }
-module.exports = { createReportLinks, createReportDetailHandlers, ReportLinkError, positiveId, utcTimestamp, imageUrls };
+module.exports = { createReportDetailHandlers };
