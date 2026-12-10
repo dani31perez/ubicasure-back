@@ -125,7 +125,12 @@ function createStationReportHandlers({ poolPromise }) {
       res.status(201).json(result);
     } catch (error) {
       if (error instanceof ReportError) return res.status(error.status).json({ error: error.message, code: error.code });
-      console.error("report.create.error", { code: error.code });
+      console.error("report.create.error", {
+        code: error.code,
+        errno: error.errno,
+        sqlState: error.sqlState,
+        sqlMessage: error.sqlMessage
+      });
       const uncertain = error instanceof SqlCommitUnconfirmedError;
       res.status(503).json({ error: uncertain
         ? "No se pudo confirmar el guardado. Revisa la lista de reportes antes de volver a enviarlo."
