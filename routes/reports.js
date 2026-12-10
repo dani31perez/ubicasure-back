@@ -41,4 +41,3 @@ router.get("/getByStation", authenticateMember, async (req, res) => {
 });
 
 module.exports = router;
-

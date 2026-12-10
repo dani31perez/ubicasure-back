@@ -23,36 +23,31 @@ const trackingRoutes = createAlertTrackingRouter({ poolPromise, authenticateMemb
 router.use("/tracking", trackingRoutes);
 
 async function getAlertReliabilityAndLevel(alert) {
-  const nearby = await getNearbyAlerts(
-    Number(alert.latitude),
-    Number(alert.longitude),
-    5
-  );
+  const pool = await poolPromise;
+
+  const [reports] = await pool.execute(`
+    SELECT
+      a.email,
+      a.reliability,
+      COALESCE(u.reliability, a.reliability) AS userReliability
+    FROM Alerts a
+    LEFT JOIN Users u ON u.email = a.email
+    WHERE a.combinedId = ? AND a.active = 1
+  `, [alert.combinedId]);
 
   const usersReliability = new Map();
 
-  for (const report of nearby) {
+  for (const report of reports) {
     if (!report.email || usersReliability.has(report.email)) continue;
 
-    const value = Number(
-      report.userReliability ?? report.reliability
-    );
+    const value = Number(report.userReliability ?? report.reliability);
 
     if (Number.isFinite(value)) {
       usersReliability.set(report.email, value);
     }
   }
 
-  if (alert.email && !usersReliability.has(alert.email)) {
-    const value = Number(alert.reliability);
-
-    if (Number.isFinite(value)) {
-      usersReliability.set(alert.email, value);
-    }
-  }
-
   const reliabilityValues = [...usersReliability.values()];
-
   const isCombined = usersReliability.size >= 2;
 
   const reliability = reliabilityValues.length
@@ -64,6 +59,79 @@ async function getAlertReliabilityAndLevel(alert) {
     isCombined,
     reliability,
     level: getAlertLevel(isCombined, reliability)
+  };
+}
+
+async function getOrCreateAlertGroup(connection, latitude, longitude) {
+  const [nearby] = await connection.execute(`
+    SELECT
+      a.alertId,
+      a.combinedId,
+      a.email,
+      a.reliability,
+      COALESCE(u.reliability, a.reliability) AS userReliability,
+      ST_Distance_Sphere(
+        POINT(a.longitude, a.latitude),
+        POINT(?, ?)
+      ) / 1000 AS distanceInKm
+    FROM Alerts a
+    LEFT JOIN Users u ON u.email = a.email
+    WHERE a.active = 1
+    HAVING distanceInKm <= 5
+    ORDER BY distanceInKm
+    FOR UPDATE
+  `, [longitude, latitude]);
+
+  const groupIds = [
+  ...new Set(
+    nearby
+      .filter(row => row.combinedId != null)
+      .map(row => Number(row.combinedId))
+      .filter(Number.isInteger)
+  )
+];
+
+  if (groupIds.length === 0) {
+    const [groupResult] = await connection.execute(`
+      INSERT INTO AlertGroups () VALUES ()
+    `);
+
+    return {
+      combinedId: groupResult.insertId,
+      nearbyAlerts: nearby
+    };
+  }
+
+  const combinedId = Math.min(...groupIds);
+
+  const groupsToMerge = groupIds.filter(
+    id => id !== combinedId
+  );
+
+  if (groupsToMerge.length > 0) {
+    const placeholders = groupsToMerge.map(() => "?").join(", ");
+
+    await connection.execute(`
+      UPDATE Reports
+      SET combinedId = ?
+      WHERE combinedId IN (${placeholders})
+    `, [combinedId, ...groupsToMerge]);
+
+    await connection.execute(`
+      UPDATE Alerts
+      SET combinedId = ?
+      WHERE combinedId IN (${placeholders})
+    `, [combinedId, ...groupsToMerge]);
+
+    await connection.execute(`
+      DELETE FROM AlertGroups
+      WHERE combinedId IN (${placeholders})
+    `, groupsToMerge);
+  }
+
+  return {
+    combinedId,
+    nearbyAlerts: nearby
   };
 }
 
@@ -152,6 +220,7 @@ async function getNearbyAlerts(latitude, longitude, radiusKm, stationId) {
   const query = `
     SELECT
       alertId,
+      combinedId,
       latitude,
       longitude,
       reliability,
@@ -326,25 +395,50 @@ router.post("/", authenticateUser, upload.array("images"), async (req, res) => {
       imageUrls = await addFiles(req.files, "alert_images", email);
     }
 
-    const query = `
-      INSERT INTO Alerts (email, latitude, longitude, reliability, images)
-      VALUES (?, ?, ?, ?, ?);
-    `;
-    const [result] = await pool.execute(query, [
-      email,
-      latitude,
-      longitude,
-      reliability,
-      JSON.stringify(imageUrls),
-    ]);
+     const connection = await pool.getConnection();
 
-    const alertId = result.insertId;
+    let alertId;
+    let combinedId;
+
+    try {
+      await connection.beginTransaction();
+
+      const group = await getOrCreateAlertGroup(
+        connection,
+        userLat,
+        userLon
+      );
+
+      combinedId = group.combinedId;
+
+      const query = `
+        INSERT INTO Alerts (email, latitude, longitude, reliability, images, combinedId)
+        VALUES (?, ?, ?, ?, ?, ?);
+      `;
+      const [result] = await connection.execute(query, [
+        email,
+        latitude,
+        longitude,
+        reliability,
+        JSON.stringify(imageUrls),
+        combinedId
+      ]);
+
+      alertId = result.insertId;
+      await connection.commit();
+    } catch (transactionError) {
+      await connection.rollback();
+      throw transactionError;
+    } finally {
+      connection.release();
+    }
     await alertStream.refresh();
-    let notification = { status: "not_required", level: 0 };
 
+    let notification
     try {
       const alertData = {
         alertId,
+        combinedId,
         email,
         latitude: userLat,
         longitude: userLon,
@@ -353,7 +447,6 @@ router.post("/", authenticateUser, upload.array("images"), async (req, res) => {
 
       const classification = await getAlertReliabilityAndLevel(alertData);
       const level = classification.level;
-
       notification = { status: "not_required", level };
 
       if (level > 0) {
@@ -385,6 +478,7 @@ router.post("/", authenticateUser, upload.array("images"), async (req, res) => {
     res.status(201).json({
       message: "Alerta registrada exitosamente.",
       alertId,
+      combinedId,
       images: imageUrls,
       analysisRequired: imageUrls.length > 0,
       notification
