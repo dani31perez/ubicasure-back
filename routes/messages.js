@@ -6,12 +6,16 @@ const db = new Firestore();
 const messageRef = db.collection("messages");
 const upload = multer({ storage: multer.memoryStorage() });
 const { addFiles } = require("../utils/utils.js");
+const { poolPromise } = require("../config/dbConfig");
+const { optionalChatIdentity } = require("../middleware/chatIdentity");
+const { createChatService, ChatError } = require("../utils/chatService");
+const chats = createChatService({ db, poolPromise });
 
 /*
   POST /
   Agrega un nuevo mensaje a un chat específico.
 */
-router.post("/", upload.single("data"), async (req, res) => {
+router.post("/", upload.single("data"), optionalChatIdentity, async (req, res) => {
   const { chatId, sender, type, position } = req.body;
   const senderName = typeof req.body.senderName === "string" ? req.body.senderName.trim() : "";
 
@@ -27,6 +31,14 @@ router.post("/", upload.single("data"), async (req, res) => {
     const chatDoc = await chatRef.get();
     if (!chatDoc.exists) {
       return res.status(404).send("Chat not found.");
+    }
+    if (req.chatIdentity) {
+      await chats.authorize(chatDoc.data(), req.chatIdentity);
+      const participant = chatDoc.data().users?.[req.chatIdentity.kind === "station" ? 1 : 0];
+      if (sender !== participant) return res.status(403).json({ error: "El remitente no corresponde a tu sesión." });
+    }
+    else if (!chatDoc.data().users?.includes(sender)) {
+      return res.status(403).json({ error: "El remitente no pertenece a esta conversación." });
     }
 
     let messageContent;
@@ -94,7 +106,7 @@ router.post("/", upload.single("data"), async (req, res) => {
       const name = fromUser && senderName === sender && chat.userName ? chat.userName : senderName;
       const lastMessage = { id: ref.id, sequence, sender, senderName: name, type, timestamp,
         data: type === "Imagen" ? "Imagen" : messageContent };
-      const updates = { lastMessage };
+      const updates = { lastMessage, ActiveUser: true, ActiveStation: true };
       if (fromUser && name !== sender) updates.userName = name;
       const message = { ...messageData, senderName: name };
       transaction.create(ref, message);
@@ -104,6 +116,7 @@ router.post("/", upload.single("data"), async (req, res) => {
     if (!saved) return res.status(404).send("Chat not found.");
     res.status(201).json(saved);
   } catch (err) {
+    if (err instanceof ChatError) return res.status(err.status).json({ error: err.message, code: err.code });
     console.error("Error adding message:", err);
     res.status(500).send("Error adding message");
   }
@@ -113,10 +126,15 @@ router.post("/", upload.single("data"), async (req, res) => {
   GET /getByChat/:chatId
   Obtiene todos los mensajes de un chat específico.
 */
-router.get("/getByChat/:chatId", async (req, res) => {
+router.get("/getByChat/:chatId", optionalChatIdentity, async (req, res) => {
   const { chatId } = req.params;
 
   try {
+    if (req.chatIdentity) {
+      const chat = await db.collection("chats").doc(chatId).get();
+      if (!chat.exists) return res.status(404).json({ error: "Chat no encontrado." });
+      await chats.authorize(chat.data(), req.chatIdentity);
+    }
     const messagesQuery = messageRef.where("chatId", "==", chatId);
     const querySnapshot = await messagesQuery.get();
 
@@ -127,6 +145,7 @@ router.get("/getByChat/:chatId", async (req, res) => {
 
     res.status(200).json(messages);
   } catch (error) {
+    if (error instanceof ChatError) return res.status(error.status).json({ error: error.message, code: error.code });
     console.error("Error fetching messages by chatId:", error);
     res.status(500).send("Error fetching messages");
   }

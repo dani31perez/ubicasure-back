@@ -1,6 +1,6 @@
 const { alertHasImages, evaluateReliability, reliabilityLevel, normalizeReliability } = require("./userReliability");
 
-function createStationReportHandlers({ poolPromise }) {
+function createStationReportHandlers({ poolPromise, reportLinks }) {
   async function candidates(req, res) {
     res.set("Cache-Control", "no-store");
     try {
@@ -37,6 +37,7 @@ function createStationReportHandlers({ poolPromise }) {
     }
     if (content.length > 16000) return res.status(400).json({ error: "El reporte es demasiado largo." });
     let connection;
+    let commitStarted = false;
     try {
       const pool = await poolPromise;
       connection = await pool.getConnection();
@@ -68,6 +69,9 @@ function createStationReportHandlers({ poolPromise }) {
         VALUES (?, ?, ?, ?)
       `, [req.member.stationId, req.member.email, alert.email, content]);
       await connection.execute("UPDATE Users SET reliability = ? WHERE email = ?", [evaluation.after, alert.email]);
+      // El vínculo se guarda antes del commit. Un error aquí revierte el reporte y sus puntos.
+      await reportLinks.save({ reportId: result.insertId, stationId: req.member.stationId, userEmail: alert.email }, alert.alertId);
+      commitStarted = true;
       await connection.commit();
       return res.status(201).json({
         message: "Reporte creado exitosamente.", reportId: result.insertId,
@@ -76,7 +80,10 @@ function createStationReportHandlers({ poolPromise }) {
     } catch (error) {
       if (connection) await connection.rollback().catch(() => {});
       console.error("report.create.error", { code: error.code });
-      return res.status(500).json({ error: "No se pudo guardar el reporte. Vuelve a intentarlo." });
+      return res.status(503).json({ error: commitStarted
+        ? "No se pudo confirmar el guardado. Revisa la lista de reportes antes de volver a enviarlo."
+        : "No se pudo guardar el reporte y su alerta. Vuelve a intentarlo.",
+        code: commitStarted ? "report_commit_unconfirmed" : "report_not_saved" });
     } finally {
       if (connection) connection.release();
     }

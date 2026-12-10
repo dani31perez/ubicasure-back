@@ -2,11 +2,20 @@ const express = require("express");
 const router = express.Router();
 const { poolPromise } = require("../config/dbConfig");
 const {authenticateMember} = require("../middleware/jwt")
+const { Firestore } = require("@google-cloud/firestore");
+const { createChatService } = require("../utils/chatService");
+const { createReportLinks, createReportDetailHandlers } = require("../utils/reportLinks");
+const db = new Firestore();
+const reportLinks = createReportLinks({ db });
 
 const { createStationReportHandlers } = require("../utils/stationReports");
-const handlers = createStationReportHandlers({ poolPromise });
+const handlers = createStationReportHandlers({ poolPromise, reportLinks });
+const details = createReportDetailHandlers({ poolPromise, links: reportLinks, chats: createChatService({ db, poolPromise }) });
 router.get("/candidates", authenticateMember, handlers.candidates);
 router.post("/", authenticateMember, handlers.create);
+router.get("/:reportId/details", authenticateMember, details.details);
+router.put("/:reportId/alert", authenticateMember, details.link);
+router.post("/:reportId/conversation", authenticateMember, details.conversation);
 
 router.get("/getByStation", authenticateMember, async (req, res) => {
   const { stationId } = req.member;

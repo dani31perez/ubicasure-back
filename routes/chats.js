@@ -1,155 +1,64 @@
 const express = require("express");
-const router = express.Router();
 const { Firestore } = require("@google-cloud/firestore");
 const { poolPromise } = require("../config/dbConfig");
-const db = new Firestore();
-const messageRef = db.collection("messages");
-const chatRef = db.collection("chats");
-
-// Older chats store the station name as the second participant.
-async function filterByStation(docs, stationId) {
-  if (stationId === undefined) return docs;
-  const id = Number(stationId);
-  const legacyNames = [...new Set(docs.filter(doc => doc.data().stationId == null)
-    .map(doc => doc.data().users[1]).filter(name => typeof name === "string"))];
-  let matchingNames = [];
-  if (legacyNames.length) {
+const { createChatService, ChatError } = require("../utils/chatService");
+const { optionalChatIdentity, requireChatIdentity } = require("../middleware/chatIdentity");
+const router = express.Router();
+const chats = createChatService({ db: new Firestore(), poolPromise });
+const respond = handler => async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  try { await handler(req, res); }
+  catch (error) {
+    if (!(error instanceof ChatError)) console.error("chat.request.error", { code: error.code });
+    res.status(error instanceof ChatError ? error.status : 503).json({
+      error: error instanceof ChatError ? error.message : "No se pudo consultar la conversación.",
+      code: error instanceof ChatError ? error.code : "chat_unavailable",
+    });
+  }
+};
+// Las lecturas y el inicio conservan compatibilidad con el cliente de usuarios anterior.
+router.post("/", optionalChatIdentity, respond(async (req, res) => {
+  let { sender, senderName, receiver, stationId } = req.body ?? {};
+  if (req.chatIdentity?.kind === "station") stationId = req.chatIdentity.stationId;
+  if (req.chatIdentity?.kind === "user") sender = req.chatIdentity.email;
+  if (stationId == null) {
+    if (typeof receiver !== "string" || !receiver.trim()) throw new ChatError(400, "invalid_station", "Selecciona una estación.");
     const pool = await poolPromise;
-    const [rows] = await pool.query(`
-      SELECT name FROM Stations WHERE name IN (?)
-      GROUP BY name HAVING COUNT(*) = 1 AND MIN(stationId) = ?
-    `, [legacyNames, id]);
-    matchingNames = rows.map(row => row.name);
+    const [rows] = await pool.execute("SELECT stationId, name FROM Stations WHERE name = ? LIMIT 2", [receiver]);
+    if (rows.length !== 1) throw new ChatError(rows.length ? 409 : 404, "invalid_station", "Selecciona una estación registrada por stationId.");
+    stationId = rows[0].stationId;
   }
-  return docs.filter(doc => {
-    const chat = doc.data();
-    return chat.stationId === id || (chat.stationId == null && matchingNames.includes(chat.users[1]));
-  });
-}
-
-router.use((req, res, next) => {
-  const id = req.query.stationId ?? req.body?.stationId;
-  if (id != null && (!(typeof id === "string" || typeof id === "number") ||
-      !/^[1-9]\d*$/.test(String(id)) || Number(id) > 4294967295)) {
-    return res.status(400).json({ error: "stationId inválido." });
+  const result = await chats.getOrCreate({ userEmail: sender, senderName, stationId, identity: req.chatIdentity });
+  res.status(result.created ? 201 : 200).json(result.chat);
+}));
+router.get("/getByUsername/:username", optionalChatIdentity, respond(async (req, res) => {
+  res.status(200).json(await chats.list(req.params.username, req.query.stationId, req.chatIdentity));
+}));
+// Buscar incluye los ocultos y no los reactiva.
+router.get("/getByBothUsers/:user1/:user2", optionalChatIdentity, respond(async (req, res) => {
+  let stationId = req.chatIdentity?.kind === "station" ? req.chatIdentity.stationId : req.query.stationId;
+  if (req.chatIdentity?.kind === "user" && req.chatIdentity.email.toLowerCase() !== req.params.user1.toLowerCase()) {
+    throw new ChatError(403, "not_chat_user", "Solo puedes consultar tus conversaciones.");
   }
-  next();
-});
-
-/*
-  POST /
-  Crea un nuevo chat entre dos usuarios.
-*/
-router.post("/", async (req, res) => {
-  const { sender, senderName, receiver, stationId } = req.body;
-  if (typeof sender !== "string" || !sender.trim()) {
-    return res.status(400).json({ error: "Falta el remitente." });
+  if (stationId == null) {
+    const pool = await poolPromise;
+    const [rows] = await pool.execute("SELECT stationId, name FROM Stations WHERE name = ? LIMIT 2", [req.params.user2]);
+    if (rows.length !== 1) throw new ChatError(404, "chat_not_found", "Chat no encontrado.");
+    stationId = rows[0].stationId;
   }
-
-  const pool = await poolPromise;
-  let stations;
-  if (stationId != null) {
-    [stations] = await pool.execute("SELECT stationId, name FROM Stations WHERE stationId = ?", [stationId]);
-  } else {
-    if (typeof receiver !== "string" || !receiver.trim()) {
-      return res.status(400).json({ error: "Falta stationId." });
-    }
-    [stations] = await pool.execute("SELECT stationId, name FROM Stations WHERE name = ? LIMIT 2", [receiver]);
-    if (stations.length > 1) return res.status(409).json({ error: "Selecciona la estación por stationId." });
-  }
-  if (!stations.length) return res.status(404).json({ error: "Estación sin registrar." });
-
-  const station = stations[0];
-  const chatData = { users: [sender, station.name], stationId: station.stationId, lastMessage: null };
-  if (typeof senderName === "string" && senderName.trim() && senderName.trim() !== sender) {
-    chatData.userName = senderName.trim();
-  }
-  const chat = await chatRef.add(chatData);
-  res.status(201).json({ id: chat.id, ...chatData });
-});
-
-/*
-  GET /getByUsername/:username
-  Devuelve todos los chats en los que participa un usuario.
-*/
-router.get("/getByUsername/:username", async (req, res) => {
-  const username = req.params.username;
-
-  try {
-    const stationId = req.query.stationId;
-    const chatQuery = chatRef.where("users", "array-contains", username);
-    const chatDoc = await chatQuery.get();
-    const docs = await filterByStation(chatDoc.docs, stationId);
-    if (!docs.length) {
-      return res.status(404).send("Chat not found");
-    }
-
-    const chats = docs.map((doc) => ({
-      id: doc.id,
-      ...doc.data(),
-    }));
-
-    res.status(200).json(chats);
-  } catch (err) {
-    res.status(500).send("Error getting chat");
-  }
-});
-
-/*
-  DELETE /:chatId
-  Elimina un chat por su ID, junto con todos sus mensajes asociados.
-*/
-router.delete("/:chatId", async (req, res) => {
-  const { chatId } = req.params;
-
-  try {
-    const chatDocRef = chatRef.doc(chatId);
-    const chatDocSnap = await chatDocRef.get();
-
-    if (!chatDocSnap.exists) {
-      return res.status(404).send("Chat not found");
-    }
-
-    const messages = messageRef.where("chatId", "==", chatId);
-    const messagesSnapshot = await messages.get();
-
-    const deletePromises = messagesSnapshot.docs.map((docSnap) =>
-      messageRef.doc(docSnap.id).delete()
-    );
-
-    await Promise.all(deletePromises);
-
-    await chatDocRef.delete();
-
-    res.status(200).send("Chat and its messages deleted successfully");
-  } catch (error) {
-    console.error("Error deleting chat:", error);
-    res.status(500).send("Error deleting chat and messages");
-  }
-});
-
-/*
-  GET /getByBothUsers/:user1/:user2
-  Devuelve un chat específico entre dos usuarios (si existe).
-*/
-router.get("/getByBothUsers/:user1/:user2", async (req, res) => {
-  const { user1, user2 } = req.params;
-
-  try {
-    const q = chatRef.where("users", "array-contains", user1);
-    const querySnapshot = await q.get();
-
-    const candidates = querySnapshot.docs.filter(doc => doc.data().users.includes(user2));
-    const [chat] = await filterByStation(candidates, req.query.stationId);
-
-    if (!chat) {
-      return res.status(404).send("Chat not found");
-    }
-
-    res.status(200).json({ id: chat.id, ...chat.data() });
-  } catch (err) {
-    res.status(500).send("Error getting chat");
-  }
-});
-
+  const found = await chats.findExisting(req.params.user1, stationId);
+  if (!found) throw new ChatError(404, "chat_not_found", "Chat no encontrado.");
+  if (req.chatIdentity) await chats.authorize(found.data(), req.chatIdentity);
+  res.json(chats.serializeChat(found));
+}));
+router.patch("/:chatId/visibility", requireChatIdentity, respond(async (req, res) => {
+  if (typeof req.body?.active !== "boolean") throw new ChatError(400, "invalid_visibility", "Envía active como verdadero o falso.");
+  const chat = await chats.setActive(req.params.chatId, req.chatIdentity, req.body.active);
+  res.json({ message: req.body.active ? "Conversación reactivada." : "Conversación oculta para tu lado.", chat });
+}));
+// DELETE ya no borra documentos ni mensajes y exige identificar el lado.
+router.delete("/:chatId", requireChatIdentity, respond(async (req, res) => {
+  await chats.setActive(req.params.chatId, req.chatIdentity, false);
+  res.status(200).send("Chat hidden for your side. Messages were preserved.");
+}));
 module.exports = router;
