@@ -20,6 +20,8 @@ const { getIncidentTips } = require("../utils/incidentTips.js");
 const { createAlertTrackingRouter } = require("./alertTracking.js");
 const { getOrCreateAlertGroup } = require("../utils/alertGroups");
 const { runSqlTransaction } = require("../utils/sqlTransaction");
+const { clusterAlerts } = require("../utils/alertClustering");
+const { createAlertNotifier } = require("../utils/alertNotifications");
 
 const trackingRoutes = createAlertTrackingRouter({ poolPromise, authenticateMember, authenticateUser });
 router.use("/tracking", trackingRoutes);
@@ -112,10 +114,6 @@ router.get("/stream", (req, res) => {
   });
 });
 
-function toRad(value) {
-  return (value * Math.PI) / 180;
-}
-
 async function getNearbyStationMembers(latitude, longitude) {
   const pool = await poolPromise;
   const [members] = await pool.execute(`
@@ -197,80 +195,11 @@ function getAlertLevel(isCombined, reliability) {
   return reliability > 49 ? 1 : 0;
 }
 
-async function sendAlertNotifications(level, members, alertData) {
-  if (level === 0 || !members.length) return;
-
-  const notifications = [
-    sendPushNotifications(members, alertData)
-  ];
-
-  if (level >= 2) {
-    notifications.push(
-      sendTelegramNotification(members, alertData)
-    );
-  }
-
-  if (level >= 3) {
-    notifications.push(
-      sendSmsNotifications(members, alertData)
-    );
-  }
-
-  const results = await Promise.allSettled(notifications);
-
-  results.forEach((result, index) => {
-    if (result.status === "rejected") {
-      const channels = ["Push", "Telegram", "SMS"];
-
-      console.error(
-        `Error enviando notificación por ${channels[index]}:`,
-        result.reason
-      );
-    }
-  });
-
-  return results;
-}
-
-function haversineDistanceMeters(lat1, lon1, lat2, lon2) {
-  const R = 6371000;
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return R * c;
-}
-
-function clusterAlerts(alerts, radiusMeters) {
-  const used = new Array(alerts.length).fill(false);
-  const clusters = [];
-
-  for (let i = 0; i < alerts.length; i++) {
-    if (used[i]) continue;
-    const group = [alerts[i]];
-    used[i] = true;
-
-    for (let j = i + 1; j < alerts.length; j++) {
-      if (used[j]) continue;
-      const distance = haversineDistanceMeters(
-        alerts[i].latitude,
-        alerts[i].longitude,
-        alerts[j].latitude,
-        alerts[j].longitude
-      );
-      if (distance <= radiusMeters) {
-        group.push(alerts[j]);
-        used[j] = true;
-      }
-    }
-
-    clusters.push(group);
-  }
-
-  return clusters.map((group) => (group.length === 1 ? group[0] : group));
-}
+const sendAlertNotifications = createAlertNotifier({
+  sendPush: sendPushNotifications,
+  sendTelegram: sendTelegramNotification,
+  sendSms: sendSmsNotifications,
+});
 
 async function deactivateOldAlerts() {
   try {
@@ -469,7 +398,7 @@ router.get("/", (req, res, next) => {
   try {
     await deactivateOldAlerts();
     const nearbyAlerts = await getNearbyAlerts(userLat, userLon, searchRadiusKm, req.member?.stationId);
-    const clustered = clusterAlerts(nearbyAlerts, 5); // Agrupar marcadores a 5 metros.
+    const clustered = clusterAlerts(nearbyAlerts, 5); // combinedId, con compatibilidad espacial para alertas antiguas.
 
     res.status(200).json(clustered);
   } catch (error) {

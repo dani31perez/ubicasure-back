@@ -7,32 +7,11 @@ const requireRole = require("../middleware/requireRole");
 const {authenticateMember, signMemberToken} = require("../middleware/jwt");
 const {createTelegramLink, processTelegramUpdate} = require("../config/telegram.js");
 
-router.put("/fcmToken", authenticateMember, async (req, res) => {
-  try {
-    const { fcmToken } = req.body;
-
-    if (!fcmToken) {
-      return res.status(400).json({
-        error: "Falta el token FCM.",
-      });
-    }
-
-    const member = req.member;
-
-    const pool = await poolPromise;
-
-    await pool.execute(
-      "UPDATE Members SET fcmToken = ? WHERE email = ? AND stationId = ?",
-      [fcmToken, member.email, member.stationId]
-    );
-
-    return res.status(200).json({
-      message: "Token FCM actualizado correctamente.",
-    });
-  } catch (error) {
-    return res.status(500).json({ error: error.message });
-  }
-});
+const { sendPushNotifications } = require("../utils/utils");
+const { createMemberPushHandlers } = require("../utils/memberPush");
+const push = createMemberPushHandlers({ poolPromise, sendPush: sendPushNotifications });
+router.put("/fcmToken", authenticateMember, push.register);
+router.post("/pushTest", authenticateMember, push.test);
 
 router.put(
   "/togglePosition/:email",

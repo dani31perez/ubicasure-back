@@ -69,39 +69,14 @@ async function detectIncident(imageUrl) {
   return response.json();
 }
 
-async function sendPushNotifications(members, alertData) {
-  const tokens = members
-    .map(member => member.fcmToken)
-    .filter(Boolean);
-
-  if (tokens.length === 0) {
-    console.log("No hay tokens FCM para enviar.");
-    return;
-  }
-
-  const message = {
-    notification: {
-      title: "Alerta cercana",
-      body: "Se ha detectado una alerta cerca de tu estación.",
-    },
-
-    data: {
-      alertId: String(alertData.alertId),
-      latitude: String(alertData.latitude),
-      longitude: String(alertData.longitude),
-    },
-
-    tokens,
-  };
-
-  try {
-    const response = await getMessaging().sendEachForMulticast(message);
-
-    return response;
-  } catch (error) {
-    console.error("Error enviando notificaciones FCM:", error);
-    throw error;
-  }
-}
+const { createPushSender } = require("./pushNotifications");
+const sendPushNotifications = createPushSender({
+  getMessaging,
+  removeToken: async (member, token) => {
+    const { poolPromise } = require("../config/dbConfig");
+    const pool = await poolPromise;
+    await pool.execute("UPDATE Members SET fcmToken = NULL WHERE email = ? AND stationId = ? AND CAST(fcmToken AS BINARY) = CAST(? AS BINARY)", [member.email, member.stationId, token]);
+  },
+});
 
 module.exports = { deleteFile, addFiles, detectIncident, fetchNearbyPlaces, fetchPlaceDetails, sendPushNotifications };
