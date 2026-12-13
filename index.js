@@ -1,6 +1,7 @@
 require("dotenv").config();
 const express = require("express");
 const http = require("node:http");
+const { LIVE_PATH } = require("./utils/chatLive");
 
 const stationsRoutes = require("./routes/stations");
 const userRoutes = require("./routes/users");
@@ -49,13 +50,14 @@ const port = process.env.PORT || 8080;
 
 const server = http.createServer(app);
 alertRoutes.attachWebSocketServer(server);
+messageRoutes.attachLive(server);
 
 // Each service handles only its own path. Reject unknown Upgrade requests.
 server.on("upgrade", (req, socket) => {
   let pathname;
   try { pathname = new URL(req.url, "http://localhost").pathname; }
   catch { socket.destroy(); return; }
-  if (!/^\/alerts\/(stream|tracking\/(publish|watch))\/?$/.test(pathname)) {
+  if (!/^\/alerts\/(stream|tracking\/(publish|watch))\/?$/.test(pathname) && !LIVE_PATH.test(pathname)) {
     socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
   }
 });
@@ -69,7 +71,7 @@ function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   alertRoutes.closeRealtime();
-  server.close(() => process.exit(0));
+  void messageRoutes.closeLive().finally(() => server.close(() => process.exit(0)));
   // Cloud Run allows a short grace period after SIGTERM.
   setTimeout(() => process.exit(0), 9000).unref();
 }

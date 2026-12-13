@@ -7,9 +7,16 @@ const messageRef = db.collection("messages");
 const upload = multer({ storage: multer.memoryStorage() });
 const { addFiles } = require("../utils/utils.js");
 const { poolPromise } = require("../config/dbConfig");
-const { optionalChatIdentity } = require("../middleware/chatIdentity");
+const { optionalChatIdentity, requireChatIdentity } = require("../middleware/chatIdentity");
+const { appendChatMessage, messageTimestamp } = require("../utils/chatMessages");
+const { createChatTransmissionStore, isExpiredTransmission, TRANSMISSION_TYPE } = require("../utils/chatTransmissionStore");
+const { createChatLive } = require("../utils/chatLive");
 const { createChatService, ChatError } = require("../utils/chatService");
 const chats = createChatService({ db, poolPromise });
+const transmissions = createChatTransmissionStore({ db, chats });
+const live = createChatLive({ store: transmissions, requireIdentity: requireChatIdentity });
+router.attachLive = live.attach;
+router.closeLive = live.close;
 
 /*
   POST /
@@ -24,6 +31,10 @@ router.post("/", upload.single("data"), optionalChatIdentity, async (req, res) =
     return res
       .status(400)
       .send("All fields (sender, data, chatId, type, position, senderName) are required.");
+
+  if (typeof type === "string" && type.trim().toLowerCase() === TRANSMISSION_TYPE) {
+    return res.status(400).json({ error: "Inicia la transmisión desde la cámara del chat." });
+  }
 
   try {
     // Verificar que el chat exista
@@ -61,57 +72,13 @@ router.post("/", upload.single("data"), optionalChatIdentity, async (req, res) =
       messageContent = req.body.data;
     }
 
-    // Obtener la fecha y hora actual en formato local
-    const timestamp = new Date().toLocaleString("es-GT", {
-      timeZone: "America/Guatemala",
-      year: "numeric",
-      month: "long",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hour12: true,
-    });
-
-    // Crear objeto de mensaje
     const messageData = {
-      sender,
-      data: messageContent,
-      chatId,
-      timestamp,
-      type,
-      position,
-      senderName
+      sender, data: messageContent, chatId, timestamp: messageTimestamp(), type, position, senderName,
     };
-
     const saved = await db.runTransaction(async transaction => {
       const current = await transaction.get(chatRef);
       if (!current.exists) return null;
-      const chat = current.data();
-      let sequence = 0;
-      if (Number.isSafeInteger(chat.lastMessage?.sequence)) {
-        sequence = chat.lastMessage.sequence + 1;
-      } else if (chat.lastMessage !== null) {
-        // Los chats antiguos ya tienen mensajes con IDs de la forma chatId_n.
-        const history = await transaction.get(messageRef.where("chatId", "==", chatId).select());
-        for (const doc of history.docs) {
-          const suffix = doc.id.slice(chatId.length + 1);
-          if (doc.id.startsWith(chatId + "_") && /^\d+$/.test(suffix)) {
-            sequence = Math.max(sequence, Number(suffix) + 1);
-          }
-        }
-      }
-      const ref = messageRef.doc(`${chatId}_${sequence}`);
-      const fromUser = sender === chat.users?.[0];
-      const name = fromUser && senderName === sender && chat.userName ? chat.userName : senderName;
-      const lastMessage = { id: ref.id, sequence, sender, senderName: name, type, timestamp,
-        data: type === "Imagen" ? "Imagen" : messageContent };
-      const updates = { lastMessage, ActiveUser: true, ActiveStation: true };
-      if (fromUser && name !== sender) updates.userName = name;
-      const message = { ...messageData, senderName: name };
-      transaction.create(ref, message);
-      transaction.update(chatRef, updates);
-      return { id: ref.id, ...message };
+      return appendChatMessage(db, transaction, chatRef, current.data(), messageData);
     });
     if (!saved) return res.status(404).send("Chat not found.");
     res.status(201).json(saved);
@@ -134,6 +101,7 @@ router.get("/getByChat/:chatId", optionalChatIdentity, async (req, res) => {
       const chat = await db.collection("chats").doc(chatId).get();
       if (!chat.exists) return res.status(404).json({ error: "Chat no encontrado." });
       await chats.authorize(chat.data(), req.chatIdentity);
+      if (isExpiredTransmission(chat.data())) await transmissions.end(chatId);
     }
     const messagesQuery = messageRef.where("chatId", "==", chatId);
     const querySnapshot = await messagesQuery.get();
