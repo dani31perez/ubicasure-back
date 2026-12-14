@@ -1,5 +1,6 @@
 const express = require("express");
 const { createAlertTracking, TrackingError } = require("../utils/alertTracking");
+const { ACTIVE_ALERT_SQL } = require("../utils/alertLifetime");
 
 function positiveEnv(name, fallback, min, max) {
   if (process.env[name] == null) return fallback;
@@ -18,12 +19,11 @@ function createAlertTrackingRouter({ poolPromise, authenticateMember, authentica
     async loadAlerts(alertIds) {
       if (!alertIds.length) return [];
       const pool = await poolPromise;
-      // Read only. Use the existing one-hour lifetime and attendance fields.
       const [rows] = await pool.execute(`
         SELECT a.alertId, a.email,
           (SELECT JSON_ARRAYAGG(ats.stationId) FROM AlertAttendingStations ats
            WHERE ats.alertId = a.alertId) AS attendingStationIds,
-          (active = 1 AND fechaCreacion >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)) AS trackingEligible
+          (${ACTIVE_ALERT_SQL}) AS trackingEligible
         FROM Alerts a
         WHERE alertId IN (${alertIds.map(() => "?").join(",")})
       `, alertIds);

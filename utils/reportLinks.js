@@ -1,5 +1,6 @@
 const { ReportError, emailKey, positiveId, utcTimestamp, imageUrls } = require("./reportGroups");
 const { runSqlTransaction } = require("./sqlTransaction");
+const { ACTIVE_ALERT_SQL } = require("./alertLifetime");
 
 // Reports.combinedId y Alerts.combinedId son la única relación del reporte.
 function createReportDetailHandlers({ poolPromise, chats }) {
@@ -17,7 +18,7 @@ function createReportDetailHandlers({ poolPromise, chats }) {
       if (report.combinedId != null) {
         [alerts] = await connection.execute(`
           SELECT a.alertId, a.combinedId, a.email AS userEmail, u.fullName AS userName,
-            a.images, a.active, a.latitude, a.longitude,
+            a.images, (${ACTIVE_ALERT_SQL}) AS active, a.latitude, a.longitude,
             DATE_FORMAT(a.fechaCreacion, '%Y-%m-%dT%H:%i:%sZ') AS createdAt
           FROM Alerts a LEFT JOIN Users u ON u.email = a.email
           WHERE a.combinedId = ? ORDER BY a.fechaCreacion, a.alertId

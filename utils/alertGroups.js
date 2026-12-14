@@ -1,9 +1,11 @@
+const { ACTIVE_ALERT_SQL } = require("./alertLifetime");
+
 async function getOrCreateAlertGroup(connection, latitude, longitude) {
   const [nearby] = await connection.execute(`
     SELECT a.alertId, a.combinedId,
       ST_Distance_Sphere(POINT(a.longitude, a.latitude), POINT(?, ?)) / 1000 AS distanceInKm
     FROM Alerts a
-    WHERE a.active = 1
+    WHERE ${ACTIVE_ALERT_SQL}
     HAVING distanceInKm <= 5
     ORDER BY a.alertId
     FOR UPDATE

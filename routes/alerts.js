@@ -22,6 +22,7 @@ const { getOrCreateAlertGroup } = require("../utils/alertGroups");
 const { runSqlTransaction } = require("../utils/sqlTransaction");
 const { clusterAlerts } = require("../utils/alertClustering");
 const { createAlertNotifier } = require("../utils/alertNotifications");
+const { ALERT_ACTIVE_INTERVAL_SQL, ALERT_EXPIRY_CUTOFF_SQL, ACTIVE_ALERT_SQL } = require("../utils/alertLifetime");
 
 const trackingRoutes = createAlertTrackingRouter({ poolPromise, authenticateMember, authenticateUser });
 router.use("/tracking", trackingRoutes);
@@ -36,7 +37,7 @@ async function getAlertReliabilityAndLevel(alert) {
       COALESCE(u.reliability, a.reliability) AS userReliability
     FROM Alerts a
     LEFT JOIN Users u ON u.email = a.email
-    WHERE a.combinedId = ? AND a.active = 1
+    WHERE a.combinedId = ? AND ${ACTIVE_ALERT_SQL}
   `, [alert.combinedId]);
 
   const usersReliability = new Map();
@@ -82,8 +83,7 @@ async function loadDashboardAlerts() {
     SELECT alertId, latitude, longitude, reliability, images, analysis,
            fechaCreacion, ${attendingNames} AS attendingStations
     FROM Alerts a
-    WHERE active = 1
-      AND fechaCreacion >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)
+    WHERE ${ACTIVE_ALERT_SQL}
     ORDER BY alertId;
   `);
   return rows.map(row => ({
@@ -163,7 +163,7 @@ async function getNearbyAlerts(latitude, longitude, radiusKm, stationId) {
         POINT(?, ?)
       ) / 1000 AS distanceInKm
     FROM Alerts a
-    WHERE active = 1
+    WHERE ${ACTIVE_ALERT_SQL}
     HAVING distanceInKm <= ?
     ORDER BY distanceInKm;
   `;
@@ -207,7 +207,7 @@ async function deactivateOldAlerts() {
       UPDATE Alerts
       SET active = 0
       WHERE active = 1
-        AND fechaCreacion < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR);
+        AND fechaCreacion <= ${ALERT_EXPIRY_CUTOFF_SQL};
     `;
     const pool = await poolPromise;
     const [result] = await pool.execute(query);
@@ -306,12 +306,25 @@ router.post("/", authenticateUser, upload.array("images"), async (req, res) => {
       notification = { status: "unconfirmed", level: notification?.level ?? 0 };
     }
 
+    let activeRemainingMillis = null;
+    try {
+      const [[timing]] = await pool.execute(`
+        SELECT GREATEST(0, TIMESTAMPDIFF(MICROSECOND, UTC_TIMESTAMP(3),
+          DATE_ADD(fechaCreacion, ${ALERT_ACTIVE_INTERVAL_SQL})) DIV 1000) AS activeRemainingMillis
+        FROM Alerts WHERE alertId = ?
+      `, [alertId]);
+      activeRemainingMillis = timing?.activeRemainingMillis ?? null;
+    } catch (timingError) {
+      console.warn("No se pudo consultar la vigencia de la alerta:", timingError.code);
+    }
+
     res.status(201).json({
       message: "Alerta registrada exitosamente.",
       alertId,
       combinedId,
       images: imageUrls,
       analysisRequired: imageUrls.length > 0,
+      activeRemainingMillis,
       notification
     });
   } catch (error) {
@@ -334,7 +347,8 @@ router.post("/:alertId/analyze", authenticateUser, async (req, res) => {
     const pool = await poolPromise;
     await deactivateOldAlerts();
     const [rows] = await pool.execute(
-      "SELECT alertId, email, latitude, longitude, images, analysis, active FROM Alerts WHERE alertId = ? AND email = ?",
+      `SELECT a.alertId, a.email, a.latitude, a.longitude, a.images, a.analysis, (${ACTIVE_ALERT_SQL}) AS active
+       FROM Alerts a WHERE a.alertId = ? AND a.email = ?`,
       [alertId, email]
     );
     if (!rows.length) return res.status(404).json({ error: "Alerta no encontrada." });
@@ -441,7 +455,7 @@ router.get("/getbyStation/:stationId", authenticateMember, async (req, res) => {
              COALESCE((SELECT u.reliability FROM Users u WHERE u.email = a.email), a.reliability) AS userReliability,
              ${attendingNames} AS attendingStations, a.images, a.fechaCreacion
       FROM AlertAttendingStations ats JOIN Alerts a ON a.alertId = ats.alertId
-      WHERE a.active = 1 AND ats.stationId = ?
+      WHERE ${ACTIVE_ALERT_SQL} AND ats.stationId = ?
       ORDER BY a.fechaCreacion DESC;
     `;
     const [rows] = await pool.execute(query, [stationId]);
