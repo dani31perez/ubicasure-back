@@ -48,7 +48,7 @@ const addFiles = async (files, storagePath, id) => {
   );
 };
 
-async function detectIncident(imageUrl) {
+async function detectIncident(imageUrl, signal) {
   const response = await fetch(`${process.env.AI_SERVICE_URL}/analyze`, {
     method: "POST",
     headers: {
@@ -56,6 +56,7 @@ async function detectIncident(imageUrl) {
       "x-api-key": process.env.AI_SERVICE_SECRET,
     },
     body: JSON.stringify({ image_url: imageUrl }),
+    signal,
   });
 
   if (!response.ok) {

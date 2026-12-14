@@ -22,7 +22,8 @@ const { getOrCreateAlertGroup } = require("../utils/alertGroups");
 const { runSqlTransaction } = require("../utils/sqlTransaction");
 const { clusterAlerts } = require("../utils/alertClustering");
 const { createAlertNotifier } = require("../utils/alertNotifications");
-const { ALERT_ACTIVE_INTERVAL_SQL, ALERT_EXPIRY_CUTOFF_SQL, ACTIVE_ALERT_SQL } = require("../utils/alertLifetime");
+const { ALERT_ACTIVE_REMAINING_SQL, ALERT_EXPIRY_CUTOFF_SQL, ACTIVE_ALERT_SQL } = require("../utils/alertLifetime");
+const { createAlertAnalysisHandlers, hasAnalysisLease } = require("../utils/alertAnalysis");
 
 const trackingRoutes = createAlertTrackingRouter({ poolPromise, authenticateMember, authenticateUser });
 router.use("/tracking", trackingRoutes);
@@ -99,6 +100,11 @@ async function loadDashboardAlerts() {
 }
 
 const alertStream = createAlertStream({ loadActiveAlerts: loadDashboardAlerts });
+const alertAnalysis = createAlertAnalysisHandlers({
+  poolPromise, detectIncident,
+  loadTips: analysis => getIncidentTips(getFirestore(), analysis),
+  refreshAlerts: alertStream.refresh,
+});
 router.attachWebSocketServer = server => {
   alertStream.attach(server);
   trackingRoutes.attachWebSocketServer(server);
@@ -179,6 +185,7 @@ async function getNearbyAlerts(latitude, longitude, radiusKm, stationId) {
 
   return rows.map((row) => ({
     ...row,
+    analysis: hasAnalysisLease(row.analysis) ? null : row.analysis,
     ...(stationId === undefined ? {} : { withinCoverage: Number(row.withinCoverage) === 1 }),
     latitude: Number(row.latitude),
     longitude: Number(row.longitude),
@@ -309,9 +316,8 @@ router.post("/", authenticateUser, upload.array("images"), async (req, res) => {
     let activeRemainingMillis = null;
     try {
       const [[timing]] = await pool.execute(`
-        SELECT GREATEST(0, TIMESTAMPDIFF(MICROSECOND, UTC_TIMESTAMP(3),
-          DATE_ADD(fechaCreacion, ${ALERT_ACTIVE_INTERVAL_SQL})) DIV 1000) AS activeRemainingMillis
-        FROM Alerts WHERE alertId = ?
+        SELECT ${ALERT_ACTIVE_REMAINING_SQL} AS activeRemainingMillis
+        FROM Alerts a WHERE a.alertId = ?
       `, [alertId]);
       activeRemainingMillis = timing?.activeRemainingMillis ?? null;
     } catch (timingError) {
@@ -335,65 +341,8 @@ router.post("/", authenticateUser, upload.array("images"), async (req, res) => {
   }
 });
 
-router.post("/:alertId/analyze", authenticateUser, async (req, res) => {
-  const { alertId } = req.params;
-  const email = req.user.email;
-
-  if (!email) return res.status(403).json({ error: "La cuenta debe tener un correo asociado." });
-  if (!/^[1-9]\d*$/.test(alertId)) {
-    return res.status(400).json({ error: "El identificador de alerta no es válido." });
-  }
-  try {
-    const pool = await poolPromise;
-    await deactivateOldAlerts();
-    const [rows] = await pool.execute(
-      `SELECT a.alertId, a.email, a.latitude, a.longitude, a.images, a.analysis, (${ACTIVE_ALERT_SQL}) AS active
-       FROM Alerts a WHERE a.alertId = ? AND a.email = ?`,
-      [alertId, email]
-    );
-    if (!rows.length) return res.status(404).json({ error: "Alerta no encontrada." });
-    const alert = rows[0];
-    if (!alert.active) return res.status(409).json({ error: "La alerta está desactivada." });
-    const images = parseArray(alert.images);
-    if (!images.length || images.some(url => typeof url !== "string" || !url)) {
-      return res.status(400).json({ error: "La alerta no tiene imágenes para analizar." });
-    }
-
-    const errors = [];
-    const analysis = await Promise.all(images.map(async (url, imageIndex) => {
-      try {
-        const result = await detectIncident(url);
-        if (result?.success !== true || typeof result.incident_detected !== "boolean") {
-          throw new Error("Respuesta de análisis inválida.");
-        }
-        return result;
-      } catch {
-        errors.push({ imageIndex, error: "No fue posible analizar esta imagen." });
-        return null;
-      }
-    }));
-
-    await pool.execute("UPDATE Alerts SET analysis = ? WHERE alertId = ?", [
-      JSON.stringify(analysis), alert.alertId,
-    ]);
-    await alertStream.refresh();
-
-    let tips = [];
-    let tipsStatus = "available";
-    try { tips = await getIncidentTips(getFirestore(), analysis); }
-    catch { tipsStatus = "unavailable"; }
-
-    const allFailed = analysis.every(result => result === null);
-    res.status(allFailed ? 502 : 200).json({
-      alertId: alert.alertId,
-      analysis,
-      errors: errors.sort((a, b) => a.imageIndex - b.imageIndex),
-      tips, tipsStatus,
-    });
-  } catch {
-    res.status(500).json({ error: "No fue posible completar el análisis de la alerta." });
-  }
-});
+router.get("/active", authenticateUser, alertAnalysis.active);
+router.post("/:alertId/analyze", authenticateUser, alertAnalysis.analyze);
 
 router.get("/", (req, res, next) => {
   if (req.query.stationId === undefined) return next();
