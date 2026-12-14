@@ -3,6 +3,10 @@ class ChatError extends Error {
   constructor(status, code, message) { super(message); this.status = status; this.code = code; }
 }
 const emailKey = value => typeof value === "string" ? value.trim().toLowerCase() : "";
+function displayName(value, email) {
+  const name = typeof value === "string" ? value.trim() : "";
+  return name && emailKey(name) !== emailKey(email) ? name : null;
+}
 const validId = value => typeof value === "string" && value.length > 0 && value.length <= 1500 && !value.includes("/");
 function serializeChat(snapshot, override) {
   const data = override ?? snapshot.data();
@@ -37,6 +41,44 @@ function createChatService({ db, poolPromise }) {
       throw new ChatError(403, "not_chat_user", "Este chat no pertenece a tu usuario.");
     }
   }
+  async function withStationUserNames(chatList, identity) {
+    if (identity?.kind !== "station") return chatList;
+
+    const missingEmails = new Map();
+    for (const chat of chatList) {
+      const email = chat.users?.[0];
+      if (emailKey(email) && !displayName(chat.userName, email)) {
+        missingEmails.set(emailKey(email), email);
+      }
+    }
+    if (!missingEmails.size) return chatList;
+
+    let names;
+    try {
+      const pool = await poolPromise;
+      const emails = [...missingEmails.values()];
+      const [users] = await pool.execute(
+        `SELECT email, fullName FROM Users WHERE email IN (${emails.map(() => "?").join(", ")})`,
+        emails
+      );
+      names = new Map(users.map(user => [emailKey(user.email), displayName(user.fullName, user.email)]));
+    } catch (error) {
+      console.warn("chat.user_names.error", { code: error.code });
+      return chatList;
+    }
+
+    return chatList.map(chat => {
+      const email = chat.users?.[0];
+      const name = names.get(emailKey(email));
+      return name && !displayName(chat.userName, email) ? { ...chat, userName: name } : chat;
+    });
+  }
+
+  async function presentChat(chat, identity) {
+    const [result] = await withStationUserNames([chat], identity);
+    return result;
+  }
+
   const pairRef = (userEmail, stationId) => pairs.doc(createHash("sha256")
     .update(JSON.stringify([emailKey(userEmail), Number(stationId)])).digest("hex"));
   async function candidates(userEmail, station) {
@@ -64,7 +106,7 @@ function createChatService({ db, poolPromise }) {
     const existing = await candidates(userEmail, station);
     const mappingRef = pairRef(userEmail, station.stationId);
     const fresh = chats.doc();
-    return db.runTransaction(async transaction => {
+    const result = await db.runTransaction(async transaction => {
       const mapping = await transaction.get(mappingRef);
       let target = mapping.exists && validId(mapping.data().chatId) ? chats.doc(mapping.data().chatId)
         : existing[0]?.ref ?? fresh;
@@ -88,11 +130,12 @@ function createChatService({ db, poolPromise }) {
       transaction.set(mappingRef, { chatId: target.id, userEmail, stationId: station.stationId });
       return { created: !previous, chat: serializeChat({ id: target.id }, data) };
     });
+    return { ...result, chat: await presentChat(result.chat, identity) };
   }
   async function setActive(chatId, identity, active) {
     if (!validId(chatId)) throw new ChatError(400, "invalid_chat", "El identificador del chat no es válido.");
     const station = identity?.kind === "station" ? await stationById(identity.stationId) : null;
-    return db.runTransaction(async transaction => {
+    const result = await db.runTransaction(async transaction => {
       const ref = chats.doc(chatId);
       const snapshot = await transaction.get(ref);
       if (!snapshot.exists) throw new ChatError(404, "chat_not_found", "Chat no encontrado.");
@@ -103,6 +146,7 @@ function createChatService({ db, poolPromise }) {
       transaction.update(ref, flags);
       return serializeChat(snapshot, { ...chat, ...flags });
     });
+    return active ? presentChat(result, identity) : result;
   }
   async function list(username, stationId, identity) {
     if (identity?.kind === "station") stationId = identity.stationId;
@@ -117,11 +161,13 @@ function createChatService({ db, poolPromise }) {
         chats.where("users", "array-contains", station.name).get(),
       ]);
       const docs = [...new Map([...modern.docs, ...legacy.docs].map(doc => [doc.id, doc])).values()];
-      return docs.filter(doc => belongsToStation(doc.data(), station) && doc.data().ActiveStation !== false).map(doc => serializeChat(doc));
+      const visible = docs.filter(doc => belongsToStation(doc.data(), station) && doc.data().ActiveStation !== false)
+        .map(doc => serializeChat(doc));
+      return withStationUserNames(visible, identity);
     }
     const snapshot = await chats.where("users", "array-contains", username).get();
     return snapshot.docs.filter(doc => doc.data().ActiveUser !== false).map(doc => serializeChat(doc));
   }
-  return { stationById, belongsToStation, authorize, findExisting, getOrCreate, setActive, list, serializeChat };
+  return { stationById, belongsToStation, authorize, findExisting, getOrCreate, setActive, list, serializeChat, presentChat };
 }
 module.exports = { createChatService, ChatError, serializeChat, validChatId: validId };

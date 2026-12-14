@@ -49,7 +49,7 @@ router.get("/getByBothUsers/:user1/:user2", optionalChatIdentity, respond(async 
   const found = await chats.findExisting(req.params.user1, stationId);
   if (!found) throw new ChatError(404, "chat_not_found", "Chat no encontrado.");
   if (req.chatIdentity) await chats.authorize(found.data(), req.chatIdentity);
-  res.json(chats.serializeChat(found));
+  res.json(await chats.presentChat(chats.serializeChat(found), req.chatIdentity));
 }));
 router.patch("/:chatId/visibility", requireChatIdentity, respond(async (req, res) => {
   if (typeof req.body?.active !== "boolean") throw new ChatError(400, "invalid_visibility", "Envía active como verdadero o falso.");
